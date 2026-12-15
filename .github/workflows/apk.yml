@@ -1,0 +1,106 @@
+# Compila el APK Android de Alquilados en los servidores gratuitos de GitHub.
+# Cómo usarlo: pestaña "Actions" > "Crear APK" > "Run workflow".
+# El APK queda publicado en "Releases" con un enlace de descarga fijo:
+#   https://github.com/ccolindres33/alquilados/releases/latest/download/alquilados.apk
+name: Crear APK
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'manifest.webmanifest'
+      - 'icons/**'
+      - '.github/workflows/apk.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    env:
+      VERSION_CODE: ${{ github.run_number }}
+      KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Preparar la llave de firma
+        id: llave
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > android/llave.keystore
+            echo "pass=$KEYSTORE_PASS" >> "$GITHUB_OUTPUT"
+            echo "tipo=fija" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No hay llave guardada en Secrets. Se usa una llave temporal: para instalar la próxima versión habrá que desinstalar esta primero."
+            P=$(openssl rand -hex 16)
+            keytool -genkeypair -keystore android/llave.keystore -storetype PKCS12 -alias alquilados \
+              -keyalg RSA -keysize 2048 -validity 10000 -storepass "$P" -keypass "$P" -dname "CN=Alquilados temporal"
+            echo "::add-mask::$P"
+            echo "pass=$P" >> "$GITHUB_OUTPUT"
+            echo "tipo=temporal" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Crear el proyecto Android
+        working-directory: android
+        env:
+          ICON_BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.pull_request.head.sha || github.sha }}/
+        run: |
+          npm ci
+          node generar.mjs
+
+      - name: Compilar
+        working-directory: android/proyecto
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Firmar
+        env:
+          PASS: ${{ steps.llave.outputs.pass }}
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          IN=android/proyecto/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$BT/zipalign" -v -p 4 "$IN" alineado.apk > /dev/null
+          "$BT/apksigner" sign --ks android/llave.keystore --ks-key-alias alquilados \
+            --ks-pass "pass:$PASS" --key-pass "pass:$PASS" --out alquilados.apk alineado.apk
+          "$BT/apksigner" verify alquilados.apk
+          FP=$(keytool -list -v -keystore android/llave.keystore -storepass "$PASS" | grep -m1 'SHA256:' | awk '{print $2}')
+          printf '[{\n  "relation": ["delegate_permission/common.handle_all_urls"],\n  "target": {\n    "namespace": "android_app",\n    "package_name": "com.isa1890.alquilados",\n    "sha256_cert_fingerprints": ["%s"]\n  }\n}]\n' "$FP" > assetlinks.json
+          rm -f android/llave.keystore alineado.apk
+          echo "### APK listo: versión 1.0.$VERSION_CODE (llave ${{ steps.llave.outputs.tipo }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "Huella SHA-256: \`$FP\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alquilados-apk
+          path: |
+            alquilados.apk
+            assetlinks.json
+
+      - name: Publicar en Releases
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-v1.0.${{ github.run_number }}
+          name: Alquilados APK 1.0.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          body: |
+            Descarga **alquilados.apk** en el teléfono Android y ábrelo para instalarlo.
+            Enlace fijo a la última versión: https://github.com/${{ github.repository }}/releases/latest/download/alquilados.apk
+            Llave: ${{ steps.llave.outputs.tipo }}.
+          files: |
+            alquilados.apk
+            assetlinks.json
+          make_latest: true
