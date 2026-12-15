@@ -7,15 +7,15 @@
  *
  * Solo lee Firestore: nunca modifica la plataforma.
  */
-var PROYECTO = 'PEGAR_ID_DEL_PROYECTO';
+var PROYECTO = 'alquilados-14574';
 
 var PESTANAS = {
   solicitudes: {nombre: 'Solicitudes', cols: ['ID', 'N°', 'Pedido', 'Creada', 'Solicitante', 'Nombre solicitante', 'Servicio', 'Tipo de equipo',
     'Origen', 'Destinos', 'Regresa al origen', 'Fecha requerida', 'Detalle', 'Estado', 'Reparto (centro|%)', 'Distribuidor', 'Equipo', 'Proveedor',
     'Chofer', 'Teléfono del chofer', 'Km planificados', 'Km recorridos', 'Espera (min)', 'Observación', 'Monto', 'Inicio (chofer)', 'Fin (chofer)',
-    'Odómetro inicial', 'Odómetro final', 'GPS inicio', 'GPS fin', 'Aviso', 'Última modificación']},
+    'Odómetro inicial', 'Odómetro final', 'GPS inicio', 'GPS fin', 'Aviso', 'Última modificación', 'Monto recalculado', 'Revisión del monto']},
   reparto: {nombre: 'Reparto por centro de costo', cols: ['ID solicitud', 'N°', 'Pedido', 'Fecha requerida', 'Centro de costo', 'Nombre', 'Porcentaje', 'Monto', 'Estado']},
-  cargos: {nombre: 'Cargos', cols: ['ID solicitud', 'N°', 'Fecha requerida', 'Equipo', 'Proveedor', 'ID tarifa', 'Tipo de pago', 'Actividad', 'Cantidad', 'Tarifa', 'Monto', 'Estado']},
+  cargos: {nombre: 'Cargos', cols: ['ID solicitud', 'N°', 'Fecha requerida', 'Equipo', 'Proveedor', 'ID tarifa', 'Tipo de pago', 'Actividad', 'Cantidad', 'Tarifa', 'Monto', 'Estado', 'Tarifa del catálogo', 'Revisión']},
   historial: {nombre: 'Historial', cols: ['ID solicitud', 'N°', 'Estado', 'Fecha', 'Usuario', 'Nota']},
   pedidos: {nombre: 'Pedidos', cols: ['Pedido', 'Creado', 'Solicitante', 'Nombre', 'Solicitudes', 'Detalle']},
   danos: {nombre: 'Daños', cols: ['Fecha', 'ID solicitud', 'N°', 'Equipo', 'Proveedor', 'Chofer', 'Descripción', 'Reportado por', 'Km antes del daño', 'Equipo de reemplazo', 'Proveedor de reemplazo']},
@@ -28,6 +28,7 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('Alquilados')
     .addItem('Copiar cambios ahora', 'exportar')
     .addItem('Copiar todo de nuevo', 'exportarTodo')
+    .addItem('Revisar todos los montos', 'revisarTodo')
     .addItem('Activar copia automática cada 15 minutos', 'activarCopiaAutomatica')
     .addToUi();
 }
@@ -140,6 +141,55 @@ function reemplazarDetalle_(k, ids, filas) {
 var v_ = function (x) { return x === null || x === undefined ? '' : x; };
 var r2_ = function (x) { return Math.round(x * 100) / 100; };
 
+/* ---------------- Revisión de montos ----------------
+ * Vuelve a calcular cada monto con las tarifas del catálogo:
+ *   Por kilómetro: km recorridos × tarifa · Por día: días × tarifa · Por m³ por km (volquete): m³ × km × tarifa.
+ * ROJO: el monto guardado no cuadra con el cálculo, o la cantidad de km de la tarifa no es la recorrida.
+ * AMARILLO: el monto cuadra, pero se cobró con una tarifa distinta a la vigente (por ejemplo, un servicio
+ * cerrado antes de un cambio de tarifa). Revisarlo y, si corresponde, corregirlo en la plataforma.
+ */
+var ROJO = '#F4CCCC', AMARILLO = '#FFF2CC';
+function revisarCargo_(c, t, km) {
+  var p = [];
+  if (!t || t.pago === undefined) return {m: '', p: ['La tarifa ' + c.t + ' no existe en el catálogo'], grave: true};
+  if (c.q === null || c.q === undefined || c.v === null || c.v === undefined) return {m: '', p: [], grave: false};
+  var m = t.pago === 'POR_M3_KM' ? r2_(c.q * (km || 0) * c.v) : r2_(c.q * c.v), grave = false;
+  if (t.pago === 'POR_KM' && Number(c.q) !== Number(km)) { p.push('Tarifa ' + c.t + ': cobra ' + c.q + ' km pero se recorrieron ' + km); grave = true; }
+  if (Number(c.v) !== Number(t.tarifa)) p.push('Tarifa ' + c.t + ': se cobró a ' + c.v + ', el catálogo dice ' + t.tarifa);
+  return {m: m, p: p, grave: grave};
+}
+function revisarSolicitud_(d, tarifas) {
+  var cargos = d.cargos || [], hay = d.monto !== null && d.monto !== undefined;
+  if (!hay) return {calc: '', texto: '', color: null};
+  var total = 0, p = [], grave = false, vistos = {};
+  cargos.forEach(function (c) {
+    var r = revisarCargo_(c, tarifas[Number(c.t)], d.km);
+    if (r.m !== '') total += r.m;
+    p = p.concat(r.p); if (r.grave) grave = true;
+    if (vistos[c.t]) { p.push('Tarifa ' + c.t + ' repetida'); grave = true; }
+    vistos[c.t] = true;
+  });
+  total = r2_(total);
+  if (Math.abs(total - Number(d.monto)) >= 0.015) { p.unshift('El monto guardado (' + d.monto + ') no cuadra con el cálculo (' + total + ')'); grave = true; }
+  return {calc: total, texto: p.length ? p.join('. ') : 'OK', color: grave ? ROJO : (p.length ? AMARILLO : null)};
+}
+// Pinta cada fila según su revisión: rojo si no cuadra, amarillo si es solo una tarifa distinta.
+function colorearRevision_(k) {
+  var sh = hoja_(k), n = PESTANAS[k].cols.length, last = sh.getLastRow();
+  if (last < 2) return;
+  var col = n; // la revisión es la última columna
+  var valores = sh.getRange(2, col, last - 1, 1).getValues();
+  var colores = valores.map(function (r) {
+    var t = String(r[0] || ''), c = (t === '' || t === 'OK') ? null : (t.indexOf('[!]') === 0 ? ROJO : AMARILLO);
+    var fila = []; for (var i = 0; i < n; i++) fila.push(c); return fila;
+  });
+  sh.getRange(2, 1, last - 1, n).setBackgrounds(colores);
+}
+// Recalcula y vuelve a pintar todas las filas ya copiadas (menú Alquilados > Revisar todos los montos).
+function revisarTodo() {
+  exportarTodo();
+}
+
 /* ---------------- Copia ---------------- */
 function exportar() {
   var lock = LockService.getScriptLock();
@@ -154,11 +204,11 @@ function exportar() {
     var filas = [], rep = [], car = [], his = [], ids = [];
     sol.docs.forEach(function (d) {
       ids.push(d._id);
-      var cargos = d.cargos || [], km = d.km;
+      var cargos = d.cargos || [], km = d.km, rev = revisarSolicitud_(d, tarifas);
       filas.push([d._id, d.n, d.ped, v_(d.creada), v_(d.solE), v_(d.solN), d.sv, d.tipo, d.origen, (d.dest || []).join(' > '), d.reg ? 'SI' : 'NO',
         v_(d.fecha), v_(d.detalle), d.estado, (d.rep || []).map(function (r) { return r.cc + '|' + r.p; }).join('; '), v_(d.distN), v_(d.eq), v_(d.prov),
         v_(d.choferN), v_(d.choferT), v_(d.kmEst), v_(d.km), v_(d.espera), v_(d.obs), v_(d.monto), v_(d.ini), v_(d.fin), v_(d.odoI), v_(d.odoF),
-        v_(d.gpsI), v_(d.gpsF), v_(d.aviso), v_(d.act)]);
+        v_(d.gpsI), v_(d.gpsF), v_(d.aviso), v_(d.act), rev.calc, (rev.color === ROJO ? '[!] ' : '') + rev.texto]);
       var acum = 0, reps = d.rep || [];
       reps.forEach(function (r, i) {
         var m = '';
@@ -166,9 +216,9 @@ function exportar() {
         rep.push([d._id, d.n, d.ped, v_(d.fecha), r.cc, centros[Number(r.cc)] || '', r.p, m, d.estado]);
       });
       cargos.forEach(function (c) {
-        var t = tarifas[Number(c.t)] || {}, m = '';
-        if (c.q !== null && c.q !== undefined && c.v !== null && c.v !== undefined) m = t.pago === 'POR_M3_KM' ? r2_(c.q * (km || 0) * c.v) : r2_(c.q * c.v);
-        car.push([d._id, d.n, v_(d.fecha), v_(d.eq), v_(d.prov), c.t, PAGO[t.pago] || '', v_(t.actividad), v_(c.q), v_(c.v), m, d.estado]);
+        var t = tarifas[Number(c.t)] || {}, r = revisarCargo_(c, tarifas[Number(c.t)], km);
+        var txt = r.p.length ? (r.grave ? '[!] ' : '') + r.p.join('. ') : (r.m === '' ? '' : 'OK');
+        car.push([d._id, d.n, v_(d.fecha), v_(d.eq), v_(d.prov), c.t, PAGO[t.pago] || '', v_(t.actividad), v_(c.q), v_(c.v), r.m, d.estado, v_(t.tarifa), txt]);
       });
       (d.hist || []).forEach(function (h) { his.push([d._id, d.n, h.e, h.t ? new Date(h.t) : '', v_(h.un || h.u), v_(h.n)]); });
     });
@@ -177,6 +227,8 @@ function exportar() {
       reemplazarDetalle_('reparto', ids, rep);
       reemplazarDetalle_('cargos', ids, car);
       reemplazarDetalle_('historial', ids, his);
+      colorearRevision_('solicitudes');
+      colorearRevision_('cargos');
     }
     sol.guardar();
 

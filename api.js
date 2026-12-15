@@ -287,6 +287,7 @@ function validarReparto(rep) {
 
 function validarCargos(cs, tipo, km, conCantidad, previos) {
   if (!cs || !cs.length) err('Elige al menos una tarifa.');
+  if (cs.length > 6) err('Elige como máximo 6 tarifas por servicio.');
   const vistos = {}, prev = {};
   (previos || []).forEach(p => { if (p.v != null) prev[p.t] = p.v; });
   return cs.map(c => {
@@ -303,7 +304,7 @@ function validarCargos(cs, tipo, km, conCantidad, previos) {
       if (t.pago === 'POR_M3_KM' && q <= 0) err('Escribe los metros cúbicos cargados.');
     }
     return { t: Number(t.id), q: conCantidad ? q : null, v: conCantidad ? (prev[t.id] !== undefined ? prev[t.id] : Number(t.tarifa)) : null };
-  });
+  }).sort((a, b) => a.t - b.t); // ordenadas por número de tarifa: así lo exigen las reglas de Firestore
 }
 
 function calcularMonto(cs, km) {
@@ -435,6 +436,7 @@ export async function actualizarSolicitud(id, c, nota) {
     const r = ref('solicitudes', id), s = await tx.get(r);
     if (!s.exists()) err('No se encontró la solicitud.');
     const d = s.data(), nuevo = String(c.estado), actual = String(d.estado);
+    if (staff && (nuevo === 'asignada' || nuevo === 'finalizada')) await tarifasVigentes(tx);
     if ((TRANSICIONES[actual] || []).indexOf(nuevo) < 0) err('No se puede pasar de “' + actual + '” a “' + nuevo + '”.');
     const admin = y.rol === 'administrador', dueno = d.sol === y.id;
     let ok;
@@ -488,6 +490,15 @@ function datosServicio(d, c, limpiar) {
   return out;
 }
 
+// Vuelve a leer las tarifas oficiales dentro de la transacción, para calcular siempre con las vigentes
+// aunque el administrador las haya cambiado mientras la página estaba abierta.
+async function tarifasVigentes(tx) {
+  const s = await tx.get(ref('catalogos', 'tarifas'));
+  S.cat.tarifas = (s.exists() && s.data().items) || [];
+  S.T = {};
+  S.cat.tarifas.forEach(t => { S.T[Number(t.id)] = t; });
+}
+
 /* ---------------- Edición por distribuidor o administrador ---------------- */
 export async function editarSolicitud(id, c, motivo) {
   const y = exigirPersonal();
@@ -497,6 +508,7 @@ export async function editarSolicitud(id, c, motivo) {
     if (!s.exists()) err('No se encontró la solicitud.');
     const d = s.data(), estado = d.estado;
     if (estado === 'cancelada') err('Una solicitud cancelada no se puede editar.');
+    if (c.cargos) await tarifasVigentes(tx);
     const cerrada = ['finalizada', 'verificada', 'observada'].indexOf(estado) > -1;
     if (cerrada && !motivo) err('Escribe el motivo del cambio. Queda registrado en el historial.');
     const cambios = {}, que = [];

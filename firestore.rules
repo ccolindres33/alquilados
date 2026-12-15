@@ -78,6 +78,55 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
+    // ---------- Cálculo de montos ----------
+    // Firebase vuelve a calcular el monto con las tarifas oficiales del catálogo y rechaza
+    // cualquier monto que no cuadre:
+    //   Por kilómetro:      km recorridos × tarifa
+    //   Por día:            días × tarifa
+    //   Por m³ por km:      m³ cargados × km recorridos × tarifa (volquete)
+    // La tarifa de cada cargo debe ser la del catálogo, o la misma que ya tenía guardada
+    // (así una solicitud vieja se puede corregir sin cambiarle la tarifa con la que se cobró).
+    // Las tarifas solo las cambia el administrador (ver Catálogos arriba).
+    function r2(x) { return math.round(x * 100) / 100.0; }
+    // Devuelve el monto del cargo número i, o un número negativo enorme si el cargo no es válido
+    // (así la suma deja de cuadrar y Firebase rechaza el cambio).
+    function montoCargo(cs, i, items, s, prev) {
+      let c = cs[i];
+      let T = items[c.t - 1];
+      return (c.keys().hasOnly(['t', 'q', 'v'])
+          && T.id == c.t && T.tipo == s.tipo
+          && c.q is number && c.v is number
+          && (T.pago == 'POR_KM' ? c.q == s.km : (T.pago == 'POR_DIA' ? c.q >= 1 : c.q > 0))
+          && (c.v == T.tarifa || (prev.size() > i && prev[i].t == c.t && prev[i].v == c.v))
+          // Sin tarifas repetidas: la app las guarda ordenadas por número de tarifa
+          && (i == 0 || c.t > cs[i - 1].t))
+        ? (T.pago == 'POR_M3_KM' ? r2(c.q * s.km * c.v) : r2(c.q * c.v))
+        : -1000000000000.0;
+    }
+    function mN(cs, i, items, s, prev) { return cs.size() <= i ? 0 : montoCargo(cs, i, items, s, prev); }
+    function cargosConMonto(s, prev) {
+      let items = get(/databases/$(database)/documents/catalogos/tarifas).data.items;
+      let cs = s.cargos;
+      return s.km is number && s.km >= 0 && s.monto is number && s.monto >= 0
+        && math.abs(s.monto - r2(mN(cs, 0, items, s, prev) + mN(cs, 1, items, s, prev) + mN(cs, 2, items, s, prev)
+             + mN(cs, 3, items, s, prev) + mN(cs, 4, items, s, prev) + mN(cs, 5, items, s, prev))) < 0.015;
+    }
+    function vacioN(s, i) {
+      return s.cargos.size() <= i || (s.cargos[i].keys().hasOnly(['t', 'q', 'v']) && s.cargos[i].q == null && s.cargos[i].v == null);
+    }
+    function cargosSinMonto(s) {
+      return s.get('monto', null) == null
+        && vacioN(s, 0) && vacioN(s, 1) && vacioN(s, 2) && vacioN(s, 3) && vacioN(s, 4) && vacioN(s, 5);
+    }
+    function calculoValido() {
+      let s = request.resource.data;
+      let prev = resource.data.get('cargos', []);
+      return !cambia().hasAny(['cargos', 'km', 'monto', 'tipo'])
+        || (s.get('cargos', null) == null && s.get('monto', null) == null)
+        || (s.cargos is list && s.cargos.size() >= 1 && s.cargos.size() <= 6
+            && (cargosSinMonto(s) || cargosConMonto(s, prev is list ? prev : [])));
+    }
+
     // ---------- Solicitudes ----------
     // El solicitante solo ve y crea las suyas, y solo puede cancelarlas (antes de asignar) o verificarlas.
     // El distribuidor y el administrador gestionan todo el ciclo.
@@ -88,7 +137,7 @@ service cloud.firestore {
         && request.resource.data.estado == 'solicitada'
         && request.resource.data.keys().hasOnly(['id', 'n', 'ped', 'sol', 'solN', 'solE', 'sv', 'tipo', 'origen', 'dest', 'reg',
             'fecha', 'detalle', 'estado', 'rep', 'kmEst', 'hist', 'creada', 'act']);
-      allow update: if (personal() && request.resource.data.sol == resource.data.sol)
+      allow update: if (personal() && request.resource.data.sol == resource.data.sol && calculoValido())
         || (activo() && resource.data.sol == request.auth.uid
             && cambia().hasOnly(['estado', 'obs', 'hist', 'act'])
             && ((resource.data.estado == 'solicitada' && request.resource.data.estado == 'cancelada')
