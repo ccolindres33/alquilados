@@ -47,7 +47,7 @@ var app=document.getElementById('app'),modalRoot=document.getElementById('modal-
 /* Llamada a la lógica (api.js). Si falla, muestra el motivo. */
 function limpiarError(e){
   var m=String((e&&e.message)?e.message:e).replace(/^(Error|Exception|FirebaseError):\s*/,'');
-  if(/permission|insufficient/i.test(m))m='No tienes permiso para esta acción. Si crees que es un error, avisa al administrador.';
+  if(/permission|insufficient/i.test(m))m='No tienes permiso para esta acción, o el monto no cuadra con las tarifas oficiales (quizá cambiaron: recarga la página e inténtalo de nuevo). Si sigue pasando, avisa al administrador.';
   if(/offline|network|unavailable/i.test(m))m='No hay conexión. Revisa tu internet e intenta de nuevo.';
   return m;
 }
