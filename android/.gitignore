@@ -1,0 +1,6 @@
+node_modules/
+proyecto/
+*.keystore
+*.jks
+*.apk
+*.aab
